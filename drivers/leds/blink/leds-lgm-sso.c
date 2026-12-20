@@ -7,6 +7,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <linux/init.h>
@@ -19,6 +21,7 @@
 #include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #define SSO_DEV_NAME			"lgm-sso"
 
@@ -58,6 +61,7 @@
 #define MAX_FREQ_RANK			10
 #define DEF_GPTC_CLK_RATE		200000000
 #define SSO_DEF_BRIGHTNESS		LED_HALF
+#define SSO_SW_UPDATE_DELAY_MS		50
 
 /* SSO_CON0.RZFL: the shift clock edge the data line is driven on */
 #define DATA_CLK_EDGE_RISING		0
@@ -136,6 +140,7 @@ struct sso_gpio {
 	int freq;
 	u32 pins;
 	u32 alloc_bitmap;
+	struct delayed_work update_work;
 };
 
 /*
@@ -509,6 +514,41 @@ static int sso_gpio_get_dir(struct gpio_chip *chip, unsigned int offset)
 	return GPIO_LINE_DIRECTION_OUT;
 }
 
+static void sso_gpio_update_work(struct work_struct *work)
+{
+	struct sso_led_priv *priv = container_of(to_delayed_work(work),
+						 struct sso_led_priv,
+						 gpio.update_work);
+
+	regmap_write_bits(priv->mmap, SSO_CON0, SSO_CON0_SWU, SSO_CON0_SWU);
+}
+
+/*
+ * Shift the output word out by software. On GRX500 an update right after a
+ * change still carries the previous state of the pin, so the lamps lag one
+ * change behind. An update 30 ms later was seen to carry the new state: repeat
+ * it once the pins have not changed for a while.
+ */
+static void sso_gpio_sw_update(struct sso_led_priv *priv)
+{
+	regmap_write_bits(priv->mmap, SSO_CON0, SSO_CON0_SWU, SSO_CON0_SWU);
+	mod_delayed_work(system_percpu_wq, &priv->gpio.update_work,
+			 msecs_to_jiffies(SSO_SW_UPDATE_DELAY_MS));
+}
+
+/*
+ * Wait for a pending repeat of the software update and run it, so that the
+ * last change reaches the pins before the driver goes away.
+ */
+static void sso_gpio_sw_update_sync(struct sso_led_priv *priv)
+{
+	if (!delayed_work_pending(&priv->gpio.update_work))
+		return;
+
+	msleep(SSO_SW_UPDATE_DELAY_MS);
+	flush_delayed_work(&priv->gpio.update_work);
+}
+
 static int
 sso_gpio_dir_out(struct gpio_chip *chip, unsigned int offset, int value)
 {
@@ -517,8 +557,7 @@ sso_gpio_dir_out(struct gpio_chip *chip, unsigned int offset, int value)
 
 	regmap_update_bits(priv->mmap, SSO_CPU, BIT(offset), bit << offset);
 	if (!priv->gpio.freq)
-		regmap_update_bits(priv->mmap, SSO_CON0, SSO_CON0_SWU,
-				   SSO_CON0_SWU);
+		sso_gpio_sw_update(priv);
 
 	return 0;
 }
@@ -539,8 +578,7 @@ static int sso_gpio_set(struct gpio_chip *chip, unsigned int offset, int value)
 
 	regmap_update_bits(priv->mmap, SSO_CPU, BIT(offset), value << offset);
 	if (!priv->gpio.freq)
-		regmap_update_bits(priv->mmap, SSO_CON0, SSO_CON0_SWU,
-				   SSO_CON0_SWU);
+		sso_gpio_sw_update(priv);
 
 	return 0;
 }
@@ -796,6 +834,8 @@ __dt_err:
 	list_for_each_entry(led, &priv->led_list, list)
 		sso_led_shutdown(led);
 
+	sso_gpio_sw_update_sync(priv);
+
 	return ret;
 }
 
@@ -852,6 +892,11 @@ static int sso_probe_gpios(struct sso_led_priv *priv)
 		priv->gpio.shift_clk_freq = shift_clk_freq_tbl[0];
 
 	ret = sso_gpio_hw_init(priv);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &priv->gpio.update_work,
+					   sso_gpio_update_work);
 	if (ret)
 		return ret;
 
@@ -939,6 +984,8 @@ static void intel_sso_led_remove(struct platform_device *pdev)
 		list_del(&led->list);
 		sso_led_shutdown(led);
 	}
+
+	sso_gpio_sw_update_sync(priv);
 }
 
 static const struct sso_led_variant grx500_ssoled = {

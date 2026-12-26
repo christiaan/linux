@@ -51,7 +51,12 @@ properties:
 
   intel,sso-update-rate-hz:
     description:
-      Blink frequency for SOUTs in Hz.
+      Rate in Hz at which the controller shifts the output word out by
+      itself. Rates up to 10 Hz come from the controller's own divided
+      clock. Higher rates come from a timer outside the controller, which
+      must be running. With a rate of 0 the controller shifts the word out
+      only when software requests it.
+    default: 0
 
   intel,sso-shift-clk-frequency-hz:
     description:
